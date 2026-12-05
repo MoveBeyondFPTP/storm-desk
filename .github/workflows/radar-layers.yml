@@ -1,7 +1,9 @@
-# Builds the forecast-radar layer from NOAA's HRRR files every 15 minutes and publishes it to
-# the "data" branch, which the app reads. Keeps the newest run plus every 3rd hour's run from
-# the last 24 hours. Only new runs are downloaded; a job with nothing new ends in seconds.
-name: HRRR radar
+# Builds the forecast-radar layers every 15 minutes and publishes them to the "data" branch,
+# which the app reads:
+#   HRRR  (NOAA): newest run plus every 3rd hour's run from the last 24 hours
+#   GFS   (NOAA) and ECMWF IFS (ECMWF open data): runs from the last 24 hours
+# Only new runs are downloaded; a job with nothing new ends in about a minute.
+name: Radar layers
 
 on:
   schedule:
@@ -9,7 +11,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [".github/workflows/hrrr-radar.yml", "scripts/hrrr_radar.py"]
+    paths: [".github/workflows/radar-layers.yml", "scripts/**"]
 
 permissions:
   contents: write
@@ -21,7 +23,7 @@ concurrency:
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,12 +45,18 @@ jobs:
       - name: Install
         run: pip install --quiet eccodes pyproj numpy
 
-      - name: Build radar tiles
-        id: build
+      - name: Build HRRR radar
+        id: hrrr
+        continue-on-error: true
         run: python3 scripts/hrrr_radar.py out
 
+      - name: Build GFS radar and ECMWF radar-style layers
+        id: global
+        continue-on-error: true
+        run: python3 scripts/global_radar.py out gfs ecmwf
+
       - name: Publish to the data branch
-        if: steps.build.outputs.changed == 'true'
+        if: steps.hrrr.outputs.changed == 'true' || steps.global.outputs.changed == 'true'
         run: |
           cd out
           [ -e .git ] || git init -q
@@ -57,5 +65,5 @@ jobs:
           # A fresh commit with no history each time, so old runs don't pile up in the repo.
           git checkout -q --orphan publish
           git add -A
-          git commit -q -m "HRRR radar $(date -u +%Y-%m-%dT%H:%MZ)"
+          git commit -q -m "Radar layers $(date -u +%Y-%m-%dT%H:%MZ)"
           git push -q --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" publish:data
