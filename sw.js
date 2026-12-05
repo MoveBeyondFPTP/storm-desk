@@ -1,5 +1,5 @@
 // Keeps the app working offline-ish and reuses past model runs (they never change once published).
-const SHELL = "sd-shell-v2";
+const SHELL = "sd-shell-v3";
 const RUNS = "sd-runs";
 const FILES = ["./", "index.html", "app.js", "regions.js", "manifest.webmanifest", "icon-180.png", "icon-512.png",
   "vendor/d3-array.min.js", "vendor/d3-geo.min.js", "vendor/topojson-client.min.js", "data/countries-50m.json", "data/states-10m.json"];
@@ -13,7 +13,8 @@ self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
   // Model data for a fixed run (past runs, and the latest run's map requests, which name the run's
   // start and end hour) never changes, so answer from the phone when we can and mark it as free.
-  const isRun = url.hostname === "single-runs-api.open-meteo.com" ||
+  const isRun = (url.hostname === "raw.githubusercontent.com" && url.pathname.includes("/data/runs/")) ||
+    url.hostname === "single-runs-api.open-meteo.com" ||
     (url.hostname === "api.open-meteo.com" && url.pathname === "/v1/forecast" && url.searchParams.has("start_hour"));
   if (isRun) {
     e.respondWith(caches.open(RUNS).then(async (c) => {

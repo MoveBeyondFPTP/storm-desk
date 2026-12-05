@@ -6,6 +6,8 @@ Open the site in Safari on an iPhone, then tap Share › Add to Home Screen.
 
 ## How it works
 
+- **Radar (opens by default):** HRRR's simulated radar, colored by precipitation type (rain, snow, mix). The `HRRR radar` GitHub Actions job (`.github/workflows/hrrr-radar.yml`, `scripts/hrrr_radar.py`) runs every 15 minutes, pulls just the reflectivity and precipitation-type fields from NOAA's HRRR files on AWS, cuts them into 4° tiles at 0.025° (plus a 0.1° whole-US layer), and publishes them to the `data` branch. It keeps the newest run plus every 3rd hour's run from the last 24 hours. Radar uses no Open-Meteo calls.
+
 - No server. The page asks [Open-Meteo](https://open-meteo.com/) for a grid of points across the visible map (all nine fields in one request, so switching fields costs nothing), then paints the grid onto a canvas with state and country borders on top.
 - Latest runs come from `api.open-meteo.com`; past runs come from `single-runs-api.open-meteo.com` (Open-Meteo keeps at most one run every 3 hours per model). Past runs never change, so the app saves them on the phone and reuses them.
 - Open-Meteo's free tier is for non-commercial use, about 10,000 calls a day; each map point counts as one call. Settings › Map detail trades sharpness for allowance (Fast ≈ 150 points, Balanced ≈ 300, Sharp ≈ 600). Settings shows an estimate of today's use.
@@ -16,12 +18,10 @@ Open the site in Safari on an iPhone, then tap Share › Add to Home Screen.
 - `index.html` — layout and styles (Storm Desk design)
 - `app.js` — models, fields, data loading, map painting, point view
 - `regions.js` — bounding boxes for 50 states, DC, Puerto Rico, US regions and world regions
-- `data/` — state outlines (us-atlas) and country outlines (world-atlas, Natural Earth)
+- `data/` — state and county outlines (us-atlas), country outlines (world-atlas), highways (Natural Earth roads)
 - `vendor/` — d3-geo, d3-array, topojson-client
 - `sw.js` — offline support and the past-run cache
 
-## Full-resolution maps (possible later step)
-
-A scheduled GitHub Actions workflow could download NOAA's own GRIB2 files (NOMADS or the NOAA buckets on AWS), cut out chosen regions, render PNG map frames, and publish them to a `data` branch the app reads, the same pattern NWScast uses for its station relay.
+Map layers: county lines and highways (Natural Earth roads, with Interstate and US highway shields) appear on state-sized and smaller maps.
 
 Data: Open-Meteo.com (CC BY 4.0), from NOAA, ECMWF, DWD, Environment Canada, the Met Office, Météo-France and JMA. Not affiliated with any of these agencies.

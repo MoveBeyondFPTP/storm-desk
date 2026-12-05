@@ -54,6 +54,7 @@
   }
   const hexList = (vals, cols) => vals.map((v, i) => [v, [1, 3, 5].map((k) => parseInt(cols[i].slice(k, k + 2), 16))]);
   const FIELDS = [
+    { id: "radar", name: "Radar", noaa: true, us: "dBZ", siU: "dBZ", si: (x) => x, bands: [] },
     { id: "precip", name: "Total precip", v: "precipitation", accum: true, clear: true,
       us: "in", siU: "mm", si: (x) => x * 25.4,
       bands: hexList([0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6], ["#1f7a3a", "#2fa34a", "#5cc95b", "#a8e05f", "#f2e35b", "#f5b942", "#f08a35", "#e4572e", "#c81e3a", "#9b1d5f", "#7a2fa3", "#c79bf2"]) },
@@ -82,7 +83,37 @@
       us: "J/kg", siU: "J/kg", si: (x) => x,
       bands: hexList([100, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000], ["#2a5c8a", "#2f8fb0", "#46c29a", "#8bd35e", "#e6d84a", "#f5a742", "#ee6a33", "#d63a3a", "#b0236a", "#e070e0"]) },
   ];
-  const VARS = FIELDS.map((f) => f.v); // 9 variables: still counts as one call per point on Open-Meteo
+  const VARS = FIELDS.filter((f) => !f.noaa).map((f) => f.v); // 9 variables: still counts as one call per point on Open-Meteo
+  // Forecast radar: built from NOAA's HRRR files by this repo's GitHub job (scripts/hrrr_radar.py).
+  const RADAR_BASE = "https://raw.githubusercontent.com/MoveBeyondFPTP/storm-desk/data/";
+  const HRRR = "ncep_hrrr_conus";
+  const isRadar = () => S.field === "radar" && S.model === HRRR;
+  function radarRamp(anchors) {
+    const out = new Array(75);
+    const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+    for (let l = 0; l < 75; l++) {
+      const v = l + 5;
+      let k = 0; while (k < anchors.length - 2 && v > anchors[k + 1][0]) k++;
+      const [x0, c0] = anchors[k], [x1, c1] = anchors[k + 1];
+      const t = Math.max(0, Math.min(1, (v - x0) / (x1 - x0))), A = hex(c0), B = hex(c1);
+      out[l] = A.map((x, i) => Math.round(x + (B[i] - x) * t));
+    }
+    return out;
+  }
+  const RADAR_TYPES = [
+    { name: "Rain", ramp: radarRamp([[5, "#9fe0a8"], [15, "#3fae5a"], [25, "#1f7a3a"], [30, "#e6d84a"], [40, "#f5a742"], [45, "#ee6a33"], [50, "#d63a3a"], [55, "#a8236a"], [65, "#e070e0"], [80, "#ffffff"]]) },
+    { name: "Snow", ramp: radarRamp([[5, "#d6ecff"], [15, "#8cc4f5"], [20, "#4f9be8"], [25, "#2563c8"], [30, "#3a3db8"], [40, "#6a35b8"], [80, "#f0e0ff"]]) },
+    { name: "Mix", ramp: radarRamp([[5, "#ffd1e6"], [15, "#f7a6cf"], [25, "#e46aa0"], [35, "#c84bb0"], [80, "#7a2fa3"]]) },
+  ];
+  const RADAR_LUT = new Uint8Array(256 * 4);
+  for (let c = 1; c < 256; c++) {
+    const t = Math.floor((c - 1) / 80), l = (c - 1) % 80;
+    if (t > 2 || l > 74) continue;
+    const rgb = RADAR_TYPES[t].ramp[l];
+    RADAR_LUT.set([rgb[0], rgb[1], rgb[2], l < 5 ? 150 : 225], c * 4);
+  }
+  const decodeRadar = (c) => (c ? { dbz: ((c - 1) % 80) + 5, type: RADAR_TYPES[Math.floor((c - 1) / 80)].name.toLowerCase() } : null);
+
   const API_UNITS = "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timeformat=unixtime&timezone=GMT&cell_selection=nearest";
 
   // ---------- State ----------
@@ -238,6 +269,15 @@
     const q = d3.geoPath(proj, lx);
     const r = regionById(S.region);
     const nearUS = r.bbox[0] < -60 && r.bbox[2] > -170 && r.bbox[3] > 15 && r.bbox[1] < 72;
+    const span = r.bbox[2] - r.bbox[0];
+    if (nearUS && span <= 16) {
+      if (geo.counties) { lx.beginPath(); q(geo.counties); lx.strokeStyle = "rgba(230,237,247,.28)"; lx.lineWidth = 0.6; lx.stroke(); }
+      else loadExtras();
+    }
+    if (span <= 30) {
+      if (geo.roads) drawRoads(lx, span);
+      else loadExtras();
+    }
     if (nearUS) { lx.beginPath(); q(geo.states); lx.strokeStyle = "rgba(230,237,247,.45)"; lx.lineWidth = 0.7; lx.stroke(); }
     lx.beginPath(); q(geo.countries); lx.strokeStyle = "rgba(230,237,247,.75)"; lx.lineWidth = 0.9; lx.stroke();
     lx.beginPath(); q(geo.coast); lx.strokeStyle = "rgba(230,237,247,.6)"; lx.lineWidth = 0.8; lx.stroke();
@@ -281,6 +321,60 @@
       lx.lineWidth = 3; lx.lineJoin = "round"; lx.strokeStyle = "rgba(11,18,32,.85)"; lx.strokeText(name, p[0] + 5, p[1]);
       lx.fillText(name, p[0] + 5, p[1]);
     }
+  }
+  let extrasLoading = null;
+  function loadExtras() {
+    if (extrasLoading) return;
+    extrasLoading = Promise.all([
+      fetch("data/counties-10m.json").then((r) => r.json()).then((c) => {
+        geo.counties = topojson.mesh(c, c.objects.counties, (a, b) => a !== b && a.id.slice(0, 2) === b.id.slice(0, 2));
+      }),
+      fetch("data/roads.json").then((r) => r.json()).then((rd) => {
+        const prep = (list) => list.map(([label, c]) => {
+          let w = 180, s = 90, e = -180, n = -90;
+          for (let i = 0; i < c.length; i += 2) { if (c[i] < w) w = c[i]; if (c[i] > e) e = c[i]; if (c[i + 1] < s) s = c[i + 1]; if (c[i + 1] > n) n = c[i + 1]; }
+          return { label, c, b: [w, s, e, n] };
+        });
+        geo.roads = { i: prep(rd.i), h: prep(rd.h) };
+      }),
+    ]).then(() => { if (S.tab === "map") { buildBasemap(); draw(); } }).catch((e) => console.warn("Map layers failed", e));
+  }
+  function drawRoads(lx, span) {
+    const ext = visibleExtent();
+    const vis = (b) => b[2] >= ext[0] && b[0] <= ext[2] && b[3] >= ext[1] && b[1] <= ext[3];
+    const stroke = (list, style, width) => {
+      lx.beginPath();
+      for (const ln of list) {
+        if (!vis(ln.b)) continue;
+        for (let i = 0; i < ln.c.length; i += 2) {
+          const p = proj([ln.c[i], ln.c[i + 1]]);
+          if (!p) continue;
+          if (i === 0) lx.moveTo(p[0], p[1]); else lx.lineTo(p[0], p[1]);
+        }
+      }
+      lx.strokeStyle = style; lx.lineWidth = width; lx.lineJoin = "round"; lx.stroke();
+    };
+    if (span <= 12) stroke(geo.roads.h, "rgba(245,200,120,.38)", 0.8);
+    stroke(geo.roads.i, "rgba(245,200,120,.75)", span <= 12 ? 1.5 : 1);
+    if (span > 12) return;
+    // Interstate shields, one per route in view.
+    const seen = [];
+    lx.font = "700 9px Inter, system-ui, sans-serif"; lx.textAlign = "center"; lx.textBaseline = "middle";
+    for (const [list, fill] of [[geo.roads.i, "#1d4ed8"], span <= 5 ? [geo.roads.h, "#e6edf7"] : [[], ""]]) {
+      for (const ln of list) {
+        if (!ln.label || !vis(ln.b)) continue;
+        const mid = Math.floor(ln.c.length / 4) * 2;
+        const p = proj([ln.c[mid], ln.c[mid + 1]]);
+        if (!p || p[0] < 16 || p[1] < 12 || p[0] > W - 16 || p[1] > H - 56) continue;
+        if (seen.some((q) => (q[2] === ln.label && Math.hypot(q[0] - p[0], q[1] - p[1]) < 160) || Math.hypot(q[0] - p[0], q[1] - p[1]) < 26)) continue;
+        seen.push([p[0], p[1], ln.label]);
+        const w = 7 + ln.label.length * 5.5;
+        lx.fillStyle = fill; lx.strokeStyle = "rgba(11,18,32,.9)"; lx.lineWidth = 1;
+        lx.beginPath(); lx.roundRect ? lx.roundRect(p[0] - w / 2, p[1] - 7, w, 14, 3) : lx.rect(p[0] - w / 2, p[1] - 7, w, 14); lx.fill(); lx.stroke();
+        lx.fillStyle = fill === "#1d4ed8" ? "#ffffff" : "#0b1220"; lx.fillText(ln.label, p[0], p[1] + 0.5);
+      }
+    }
+    lx.textAlign = "start";
   }
   async function loadGeo() {
     const [world, us] = await Promise.all([fetch("data/countries-50m.json").then((r) => r.json()), fetch("data/states-10m.json").then((r) => r.json())]);
@@ -337,6 +431,7 @@
     const signal = aborter.signal;
     const m = modelById(S.model);
     stopPlay();
+    if (isRadar()) return loadRadar(token, signal);
     showStatus(`Checking latest ${m.name} run…`);
     const meta = await getMeta(m);
     if (token !== loadToken) return;
@@ -390,6 +485,90 @@
     if (dataCache.size > 10) dataCache.delete(dataCache.keys().next().value);
     useDataset(ds);
     hideStatus();
+  }
+
+  // ---------- Forecast radar from NOAA (via this repo's data branch) ----------
+  let radarManifest = null, radarManifestAt = 0;
+  async function getRadarManifest(force) {
+    if (!force && radarManifest && Date.now() - radarManifestAt < 3 * 60e3) return radarManifest;
+    const r = await fetch(RADAR_BASE + "manifest.json?cb=" + Math.floor(Date.now() / 60e3), { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status === 404 ? "the radar layer is still being built for the first time; check back in about 30 minutes" : "HTTP " + r.status);
+    radarManifest = await r.json(); radarManifestAt = Date.now();
+    return radarManifest;
+  }
+  async function gunzip(url, signal) {
+    const r = await fetch(url, { signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    if (typeof DecompressionStream === "undefined") throw new Error("this browser can't unpack radar files (needs iOS 16.4 or later)");
+    const stream = r.body.pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  async function loadRadar(token, signal) {
+    const m = modelById(HRRR);
+    showStatus("Checking latest HRRR radar run…");
+    let man;
+    try { man = await getRadarManifest(); } catch (e) { if (token === loadToken) { showStatus("Radar isn't available: " + e.message, true); cur = null; draw(); } return; }
+    if (token !== loadToken) return;
+    if (!man.runs || !man.runs.length) { showStatus("The radar layer has no runs yet; check back soon.", true); return; }
+    const runs = man.runs.map((r, i) => ({ key: i === 0 ? "latest" : String(r.init), init: r.init, info: r }));
+    renderRunChips(runs, { every: 1, guessed: false });
+    $("modelNote").textContent = "NOAA · radar built from HRRR files";
+    const run = runs.find((r) => r.key === S.run) || runs[0];
+    if (run.key !== S.run) { S.run = run.key; renderRunChips(runs, { every: 1, guessed: false }); $("modelNote").textContent = "NOAA · radar built from HRRR files"; }
+    const info = run.info, T = info.hours + 1;
+    const [D0, A0, D1, A1] = man.domain;
+    const ext = visibleExtent();
+    const fine = ext[2] - ext[0] <= 9;
+    const key = ["radar", info.id, fine ? ext.join(",") : "conus"].join("|");
+    if (dataCache.has(key)) { useDataset(dataCache.get(key)); hideStatus(); return; }
+    let grid, frames;
+    try {
+      if (fine) {
+        const deg = man.tile.deg, px = man.tile.px, res = man.tile.res;
+        const tlon0 = Math.max(D0, D0 + Math.floor((ext[0] - D0) / deg) * deg), tlon1 = Math.min(D1, D0 + Math.ceil((ext[2] - D0) / deg) * deg);
+        const tlat0 = Math.max(A0, A0 + Math.floor((ext[1] - A0) / deg) * deg), tlat1 = Math.min(A1, A0 + Math.ceil((ext[3] - A0) / deg) * deg);
+        if (tlon1 <= tlon0 || tlat1 <= tlat0) throw new Error("this area is outside HRRR's coverage");
+        const ntx = (tlon1 - tlon0) / deg, nty = (tlat1 - tlat0) / deg, W2 = ntx * px, H2 = nty * px;
+        frames = []; for (let t = 0; t < T; t++) frames.push(new Uint8Array(W2 * H2));
+        const want = [];
+        for (let ty = 0; ty < nty; ty++) for (let tx = 0; tx < ntx; tx++) {
+          const lat = tlat1 - (ty + 1) * deg, lon = tlon0 + tx * deg, name = lat + "_" + lon;
+          if (info.tiles.includes(name)) want.push([name, tx, ty]);
+        }
+        let done = 0;
+        showStatus(`Loading HRRR radar ${zHour(info.init)}…`);
+        await Promise.all(want.map(async ([name, tx, ty]) => {
+          const buf = await gunzip(`${RADAR_BASE}runs/${info.id}/t_${name}.bin.gz`, signal);
+          for (let t = 0; t < T; t++) {
+            const f = frames[t], o = t * px * px;
+            for (let r = 0; r < px; r++) f.set(buf.subarray(o + r * px, o + (r + 1) * px), (ty * px + r) * W2 + tx * px);
+          }
+          done++; if (token === loadToken) showStatus(`Loading HRRR radar ${zHour(info.init)} · ${Math.round((done / want.length) * 100)}%`);
+        }));
+        grid = { w: tlon0, e: tlon1, s: tlat0, n: tlat1, nx: W2, ny: H2, res };
+      } else {
+        showStatus(`Loading HRRR radar ${zHour(info.init)} (whole US)…`);
+        const buf = await gunzip(`${RADAR_BASE}runs/${info.id}/conus.bin.gz`, signal);
+        const cw = man.coarse.w, chh = man.coarse.h;
+        frames = []; for (let t = 0; t < T; t++) frames.push(buf.subarray(t * cw * chh, (t + 1) * cw * chh));
+        grid = { w: D0, e: D1, s: A0, n: A1, nx: cw, ny: chh, res: man.coarse.res };
+      }
+    } catch (e) {
+      if (signal.aborted || token !== loadToken) return;
+      showStatus("Couldn't load the radar: " + e.message, true); cur = null; draw(); return;
+    }
+    if (token !== loadToken) return;
+    const times = []; for (let t = 0; t < T; t++) times.push(info.init + t * 3600);
+    const ds = { radar: true, grid, frames, times, idx: times.map((_, i) => i), vals: {}, model: m, run: { key: run.key, init: info.init }, guessed: false };
+    dataCache.set(key, ds);
+    if (dataCache.size > 10) dataCache.delete(dataCache.keys().next().value);
+    useDataset(ds);
+    hideStatus();
+  }
+  function radarAt(frame, g, lon, lat) {
+    const c = Math.floor((lon - g.w) / g.res), r = Math.floor((g.n - lat) / g.res);
+    if (c < 0 || r < 0 || c >= g.nx || r >= g.ny) return 0;
+    return frame[r * g.nx + c];
   }
 
   function buildDataset(locs, grid, m, run, meta) {
@@ -463,6 +642,20 @@
   }
   function paintField() {
     if (!cur || !pix) return null;
+    if (cur.radar) {
+      const frame = cur.frames[cur.idx[+$("slider").value]];
+      if (!frame) return null;
+      const fw = pix.fw, fh = pix.fh, g = cur.grid;
+      if (!fieldCanvas || fieldCanvas.width !== fw || fieldCanvas.height !== fh) { fieldCanvas = document.createElement("canvas"); fieldCanvas.width = fw; fieldCanvas.height = fh; }
+      const fx = fieldCanvas.getContext("2d"), img = fx.createImageData(fw, fh), d = img.data;
+      for (let p = 0, n = fw * fh; p < n; p++) {
+        const code = radarAt(frame, g, pix[p * 2], pix[p * 2 + 1]);
+        if (!code) continue;
+        const k = p * 4, q = code * 4; d[k] = RADAR_LUT[q]; d[k + 1] = RADAR_LUT[q + 1]; d[k + 2] = RADAR_LUT[q + 2]; d[k + 3] = RADAR_LUT[q + 3];
+      }
+      fx.putImageData(img, 0, 0);
+      return fieldCanvas;
+    }
     const f = fieldById(S.field), set = cur.vals[f.id];
     if (!set) return null;
     const arr = set[cur.idx[+$("slider").value]];
@@ -490,13 +683,18 @@
     if (fc) { ctx.imageSmoothingEnabled = true; ctx.drawImage(fc, 0, 0, canvas.width, canvas.height); }
     if (lineCanvas) ctx.drawImage(lineCanvas, 0, 0);
     const f = fieldById(S.field);
-    if (cur && !cur.vals[f.id]) showStatus(`${cur.model.name} doesn't provide ${f.name.toLowerCase()}.`, true);
+    if (cur && !cur.radar && !cur.vals[f.id]) showStatus(`${cur.model.name} doesn't provide ${f.name.toLowerCase()}.`, true);
     else if ($("status").dataset.kind === "field") hideStatus();
     updateTip();
   }
 
   function renderLegend() {
     const f = fieldById(S.field), b = f.bands;
+    if (f.noaa) {
+      const bar = (t) => { const cols = []; for (let l = 0; l <= 60; l += 5) cols.push(`<span style="background:rgb(${t.ramp[l].join(",")})"></span>`); return cols.join(""); };
+      $("legend").innerHTML = RADAR_TYPES.map((t, i) => `<div style="flex:1"><div class="ticks" style="margin:0 0 3px;color:#e6edf7">${t.name}</div><div class="bar">${bar(t)}</div>${i === 0 ? '<div class="ticks"><span>5</span><span>35</span><span>65</span></div>' : '<div class="ticks"><span>&nbsp;</span></div>'}</div>`).join("") + '<span class="u">dBZ</span>';
+      return;
+    }
     const every = Math.ceil(b.length / 6);
     const ticks = b.filter((_, i) => i % every === 0).map((x) => `<span>${fmtTick(f, x[0])}</span>`).join("");
     $("legend").innerHTML = `<span class="u">${unitOf(f)}</span><div style="flex:1"><div class="bar">${b.map((x) => `<span style="background:rgb(${x[1].join(",")})"></span>`).join("")}</div><div class="ticks">${ticks}</div></div>`;
@@ -511,7 +709,14 @@
     dot.hidden = false; dot.style.left = xy[0] + "px"; dot.style.top = xy[1] + "px";
     const f = fieldById(S.field);
     let v = NaN;
-    if (cur && cur.vals[f.id]) v = sampleAt(cur.vals[f.id][cur.idx[+$("slider").value]], cur.grid, S.point.lon, S.point.lat);
+    if (cur && cur.radar) {
+      const c = radarAt(cur.frames[cur.idx[+$("slider").value]], cur.grid, S.point.lon, S.point.lat), rr = decodeRadar(c);
+      tip.hidden = false;
+      tip.style.left = Math.min(W - 60, Math.max(60, xy[0])) + "px"; tip.style.top = xy[1] + "px";
+      tip.innerHTML = `${rr ? rr.dbz + " dBZ · " + rr.type : "No echo"}<small>${S.point.lat.toFixed(2)}, ${S.point.lon.toFixed(2)}</small>`;
+      return;
+    }
+    if (cur && !cur.radar && cur.vals[f.id]) v = sampleAt(cur.vals[f.id][cur.idx[+$("slider").value]], cur.grid, S.point.lon, S.point.lat);
     tip.hidden = false;
     tip.style.left = Math.min(W - 60, Math.max(60, xy[0])) + "px"; tip.style.top = xy[1] + "px";
     tip.innerHTML = `${fmtVal(f, v)}<small>${S.point.lat.toFixed(2)}, ${S.point.lon.toFixed(2)}</small>`;
@@ -587,8 +792,10 @@
   }
   function renderFieldChips() {
     const box = $("fieldChips"); box.innerHTML = "";
-    for (const f of FIELDS) box.appendChild(chip(f.name, f.id === S.field, () => {
-      S.field = f.id; store.set("field", f.id); renderFieldChips(); renderHeader(); renderLegend(); draw();
+    for (const f of FIELDS.filter((x) => !x.noaa || S.model === HRRR)) box.appendChild(chip(f.name, f.id === S.field, () => {
+      const was = isRadar();
+      S.field = f.id; store.set("field", f.id); renderFieldChips(); renderHeader(); renderLegend();
+      if (was !== isRadar() && S.tab === "map") loadData(); else draw();
       if (S.tab === "point") loadPoint();
     }));
   }
@@ -598,7 +805,8 @@
     for (const m of list) box.appendChild(chip(`${m.name}${m.ai ? ' <span class="ai">AI</span>' : ""} <span class="km">${m.km} km</span>`, m.id === S.model, () => {
       if (m.id === S.model) return;
       S.model = m.id; S.run = "latest"; store.set("model", m.id);
-      renderModelChips(); renderHeader(); loadData();
+      if (S.field === "radar" && m.id !== HRRR) { S.field = "precip"; store.set("field", S.field); renderLegend(); }
+      renderFieldChips(); renderModelChips(); renderHeader(); loadData();
     }, `${m.org} · ${m.km} km grid`));
     const sel = box.querySelector('[aria-pressed="true"]'); if (sel) sel.scrollIntoView({ inline: "center", block: "nearest" });
   }
@@ -635,8 +843,9 @@
       const pick = list.find((m) => m.id === "ncep_hrrr_conus" && covers(m)) || list.find((m) => m.domain && covers(m)) || list.find((m) => m.id === "ecmwf_ifs");
       S.model = pick.id; store.set("model", S.model); S.run = "latest";
     }
+    if (S.field === "radar" && S.model !== HRRR) { S.field = "precip"; store.set("field", S.field); renderLegend(); }
     S.point = null; store.set("point", null);
-    renderHeader(); renderModelChips(); setupProjection(); cur = null; draw(); loadData();
+    renderHeader(); renderFieldChips(); renderModelChips(); setupProjection(); cur = null; draw(); loadData();
     if (S.tab === "point") loadPoint();
   }
   function renderRegionList(q) {
@@ -709,12 +918,12 @@
   // ---------- Point view ----------
   const pointCache = new Map();
   async function loadPoint() {
-    const f = fieldById(S.field);
+    const f = fieldById(S.field === "radar" ? "precip" : S.field);
     const r = regionById(S.region);
     const pt = S.point || { lon: +center(r.bbox)[0].toFixed(3), lat: +center(r.bbox)[1].toFixed(3) };
     const list = MODELS.filter((m) => inBox(pt.lon, pt.lat, m.domain));
     $("ptTitle").textContent = `${f.name} · ${S.point ? pt.lat.toFixed(2) + ", " + pt.lon.toFixed(2) : r.name + " (center)"}`;
-    $("ptSub").textContent = S.point ? "Spot you tapped on the map." : "Tap the map to choose a spot.";
+    $("ptSub").textContent = (S.point ? "Spot you tapped on the map." : "Tap the map to choose a spot.") + (S.field === "radar" ? " Radar has no point view, so this shows total precip." : "");
     const days = Math.min(16, S.days);
     const key = [f.v, pt.lat, pt.lon, days, Math.floor(Date.now() / 1800e3)].join("|");
     let j = pointCache.get(key);
@@ -807,6 +1016,10 @@
   // When the app comes back to the front, pick up a newer run if one is out.
   document.addEventListener("visibilitychange", async () => {
     if (document.visibilityState !== "visible" || S.run !== "latest" || !cur) return;
+    if (isRadar()) {
+      try { const man = await getRadarManifest(true); if (man.runs[0] && man.runs[0].init > cur.run.init) loadData(); } catch (e) {}
+      return;
+    }
     const m = modelById(S.model);
     const meta = await getMeta(m, true);
     if (meta.init > cur.run.init) loadData();
@@ -815,6 +1028,9 @@
   async function start() {
     if (!REGIONS.some((r) => r.id === S.region)) S.region = "fortcollins";
     if (!modelsForRegion(regionById(S.region)).some((m) => m.id === S.model)) { S.model = modelsForRegion(regionById(S.region))[0].id; }
+    // The app always opens on HRRR forecast radar where HRRR covers the region.
+    if (modelsForRegion(regionById(S.region)).some((m) => m.id === HRRR)) { S.model = HRRR; S.field = "radar"; }
+    else if (S.field === "radar") S.field = "precip";
     renderHeader(); renderFieldChips(); renderModelChips(); renderLegend();
     setupProjection(); draw();
     try { await loadGeo(); setupProjection(); draw(); } catch (e) { console.warn("Borders failed to load", e); }
