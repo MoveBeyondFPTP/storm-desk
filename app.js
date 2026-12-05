@@ -55,6 +55,7 @@
   const hexList = (vals, cols) => vals.map((v, i) => [v, [1, 3, 5].map((k) => parseInt(cols[i].slice(k, k + 2), 16))]);
   const FIELDS = [
     { id: "radar", name: "Radar", noaa: true, us: "dBZ", siU: "dBZ", si: (x) => x, bands: [] },
+    { id: "ptype", name: "Precip type", derived: true, us: "in/h", siU: "mm/h", si: (x) => x * 25.4, bands: [] },
     { id: "precip", name: "Total precip", v: "precipitation", accum: true, clear: true,
       us: "in", siU: "mm", si: (x) => x * 25.4,
       bands: hexList([0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6], ["#1f7a3a", "#2fa34a", "#5cc95b", "#a8e05f", "#f2e35b", "#f5b942", "#f08a35", "#e4572e", "#c81e3a", "#9b1d5f", "#7a2fa3", "#c79bf2"]) },
@@ -83,11 +84,19 @@
       us: "J/kg", siU: "J/kg", si: (x) => x,
       bands: hexList([100, 250, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000], ["#2a5c8a", "#2f8fb0", "#46c29a", "#8bd35e", "#e6d84a", "#f5a742", "#ee6a33", "#d63a3a", "#b0236a", "#e070e0"]) },
   ];
-  const VARS = FIELDS.filter((f) => !f.noaa).map((f) => f.v); // 9 variables: still counts as one call per point on Open-Meteo
+  const VARS = FIELDS.filter((f) => f.v).map((f) => f.v); // 9 variables: still counts as one call per point on Open-Meteo
   // Forecast radar: built from NOAA's HRRR files by this repo's GitHub job (scripts/hrrr_radar.py).
   const RADAR_BASE = "https://raw.githubusercontent.com/MoveBeyondFPTP/storm-desk/data/";
   const HRRR = "ncep_hrrr_conus";
-  const isRadar = () => S.field === "radar" && S.model === HRRR;
+  // Radar layers built by the repo's job. ECMWF's open data has no reflectivity, so its layer is
+  // precipitation rate shown radar-style.
+  const RADAR_SOURCES = {
+    ncep_hrrr_conus: { dir: "", kind: "hrrr", label: "Radar", note: "NOAA · radar from HRRR files" },
+    ncep_gfs_global: { dir: "gfs/", kind: "global", label: "Radar", note: "NOAA · radar from GFS files" },
+    ecmwf_ifs: { dir: "ecmwf/", kind: "global", label: "Radar-style", note: "ECMWF · rate & type (no radar in open data)" },
+  };
+  const radarSrc = () => RADAR_SOURCES[S.model];
+  const isRadar = () => S.field === "radar" && !!radarSrc();
   function radarRamp(anchors) {
     const out = new Array(75);
     const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
@@ -489,12 +498,15 @@
 
   // ---------- Forecast radar from NOAA (via this repo's data branch) ----------
   let radarManifest = null, radarManifestAt = 0;
+  const radarManifests = {};
   async function getRadarManifest(force) {
-    if (!force && radarManifest && Date.now() - radarManifestAt < 3 * 60e3) return radarManifest;
-    const r = await fetch(RADAR_BASE + "manifest.json?cb=" + Math.floor(Date.now() / 60e3), { cache: "no-store" });
-    if (!r.ok) throw new Error(r.status === 404 ? "the radar layer is still being built for the first time; check back in about 30 minutes" : "HTTP " + r.status);
-    radarManifest = await r.json(); radarManifestAt = Date.now();
-    return radarManifest;
+    const src = radarSrc(), c = radarManifests[src.dir];
+    if (!force && c && Date.now() - c.at < 3 * 60e3) return c.v;
+    const r = await fetch(RADAR_BASE + src.dir + "manifest.json?cb=" + Math.floor(Date.now() / 60e3), { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status === 404 ? "this layer is still being built for the first time; check back in about 30 minutes" : "HTTP " + r.status);
+    const v = await r.json();
+    radarManifests[src.dir] = { at: Date.now(), v };
+    return v;
   }
   async function gunzip(url, signal) {
     const r = await fetch(url, { signal });
@@ -504,6 +516,8 @@
     return new Uint8Array(await new Response(stream).arrayBuffer());
   }
   async function loadRadar(token, signal) {
+    const src = radarSrc();
+    if (src.kind === "global") return loadGlobalRadar(token, signal, src);
     const m = modelById(HRRR);
     showStatus("Checking latest HRRR radar run…");
     let man;
@@ -512,9 +526,9 @@
     if (!man.runs || !man.runs.length) { showStatus("The radar layer has no runs yet; check back soon.", true); return; }
     const runs = man.runs.map((r, i) => ({ key: i === 0 ? "latest" : String(r.init), init: r.init, info: r }));
     renderRunChips(runs, { every: 1, guessed: false });
-    $("modelNote").textContent = "NOAA · radar built from HRRR files";
+    $("modelNote").textContent = src.note;
     const run = runs.find((r) => r.key === S.run) || runs[0];
-    if (run.key !== S.run) { S.run = run.key; renderRunChips(runs, { every: 1, guessed: false }); $("modelNote").textContent = "NOAA · radar built from HRRR files"; }
+    if (run.key !== S.run) { S.run = run.key; renderRunChips(runs, { every: 1, guessed: false }); $("modelNote").textContent = src.note; }
     const info = run.info, T = info.hours + 1;
     const [D0, A0, D1, A1] = man.domain;
     const ext = visibleExtent();
@@ -565,8 +579,79 @@
     useDataset(ds);
     hideStatus();
   }
+  // GFS / ECMWF: 30° tiles on the models' 0.25° point grid; one file per tile holds every step.
+  async function loadGlobalRadar(token, signal, src) {
+    const m = modelById(S.model);
+    showStatus(`Checking latest ${m.name} ${src.label.toLowerCase()} run…`);
+    let man;
+    try { man = await getRadarManifest(); } catch (e) { if (token === loadToken) { showStatus(`${m.name} ${src.label.toLowerCase()} isn't available: ${e.message}`, true); cur = null; draw(); } return; }
+    if (token !== loadToken) return;
+    if (!man.runs || !man.runs.length) { showStatus("This layer has no runs yet; check back soon.", true); return; }
+    const runs = man.runs.map((r, i) => ({ key: i === 0 ? "latest" : String(r.init), init: r.init, info: r }));
+    const every = runs.length > 1 ? Math.round((runs[0].init - runs[1].init) / 3600) : 6;
+    const run = runs.find((r) => r.key === S.run) || runs[0];
+    S.run = run.key;
+    renderRunChips(runs, { every, guessed: false });
+    $("modelNote").textContent = src.note;
+    const info = run.info, g = man.grid, T = info.steps.length;
+    const ext = visibleExtent();
+    const west = Math.max(-180, ext[0]), east = Math.min(180, ext[2]);
+    const tw0 = -180 + Math.floor((west + 180) / g.tile) * g.tile, tw1 = -180 + Math.ceil((east + 180) / g.tile) * g.tile;
+    const tn1 = 90 - Math.floor((90 - Math.min(90, ext[3])) / g.tile) * g.tile, tn0 = 90 - Math.ceil((90 - Math.max(-90, ext[1])) / g.tile) * g.tile;
+    const ntx = Math.max(1, (tw1 - tw0) / g.tile), nty = Math.max(1, (tn1 - tn0) / g.tile), px = g.px;
+    const key = [src.dir, info.id, tw0, tw1, tn0, tn1].join("|");
+    if (dataCache.has(key)) { useDataset(dataCache.get(key)); hideStatus(); return; }
+    const W2 = ntx * px, H2 = nty * px;
+    const frames = []; for (let t = 0; t < T; t++) frames.push(new Uint8Array(W2 * H2));
+    const want = [];
+    for (let ty = 0; ty < nty; ty++) for (let tx = 0; tx < ntx; tx++) {
+      const name = (tn1 - ty * g.tile) + "_" + (tw0 + tx * g.tile);
+      if (info.tiles.includes(name)) want.push([name, tx, ty]);
+    }
+    try {
+      let done = 0;
+      showStatus(`Loading ${m.name} ${zHour(info.init)}…`);
+      await Promise.all(want.map(async ([name, tx, ty]) => {
+        const buf = await gunzip(`${RADAR_BASE}${src.dir}runs/${info.id}/t_${name}.bin.gz`, signal);
+        for (let t = 0; t < T; t++) {
+          const f = frames[t], o = t * px * px;
+          for (let r = 0; r < px; r++) f.set(buf.subarray(o + r * px, o + (r + 1) * px), (ty * px + r) * W2 + tx * px);
+        }
+        done++; if (token === loadToken) showStatus(`Loading ${m.name} ${zHour(info.init)} · ${Math.round((done / want.length) * 100)}%`);
+      }));
+    } catch (e) {
+      if (signal.aborted || token !== loadToken) return;
+      showStatus(`Couldn't load ${m.name}: ${e.message}`, true); cur = null; draw(); return;
+    }
+    if (token !== loadToken) return;
+    // Points sit at multiples of 0.25°, so each cell is centred on its point.
+    const grid = { w: tw0 - g.res / 2, e: tw0 + ntx * g.tile - g.res / 2, n: tn1 + g.res / 2, s: tn1 - nty * g.tile + g.res / 2, nx: W2, ny: H2, res: g.res };
+    const times = info.steps.map((h) => info.init + h * 3600);
+    const ds = { radar: true, grid, frames, times, idx: times.map((_, i) => i), vals: {}, model: m, run: { key: run.key, init: info.init }, guessed: false };
+    dataCache.set(key, ds);
+    if (dataCache.size > 10) dataCache.delete(dataCache.keys().next().value);
+    useDataset(ds);
+    hideStatus();
+  }
+  // Blend reflectivity between the four nearest points; take the type from the nearest one.
+  const dbzOf = (c) => (c ? ((c - 1) % 80) + 5 : 0);
+  function radarSmooth(frame, g, lon, lat) {
+    let x = lon; if (x < g.w) x += 360; else if (x >= g.w + 360) x -= 360;
+    const fx = (x - g.w) / g.res - 0.5, fy = (g.n - lat) / g.res - 0.5;
+    const i0 = Math.floor(fx), j0 = Math.floor(fy);
+    if (i0 < -1 || j0 < -1 || i0 >= g.nx || j0 >= g.ny) return 0;
+    const at = (i, j) => (i < 0 || j < 0 || i >= g.nx || j >= g.ny ? 0 : frame[j * g.nx + i]);
+    const tx = fx - i0, ty = fy - j0;
+    const z = dbzOf(at(i0, j0)) * (1 - tx) * (1 - ty) + dbzOf(at(i0 + 1, j0)) * tx * (1 - ty) + dbzOf(at(i0, j0 + 1)) * (1 - tx) * ty + dbzOf(at(i0 + 1, j0 + 1)) * tx * ty;
+    if (z < 5) return 0;
+    let near = at(Math.round(fx), Math.round(fy));
+    if (!near) near = at(i0, j0) || at(i0 + 1, j0) || at(i0, j0 + 1) || at(i0 + 1, j0 + 1);
+    const type = near ? Math.floor((near - 1) / 80) : 0;
+    return 1 + type * 80 + Math.min(74, Math.floor(z - 5));
+  }
   function radarAt(frame, g, lon, lat) {
-    const c = Math.floor((lon - g.w) / g.res), r = Math.floor((g.n - lat) / g.res);
+    let x = lon; if (x < g.w) x += 360; else if (x >= g.w + 360) x -= 360;
+    const c = Math.floor((x - g.w) / g.res), r = Math.floor((g.n - lat) / g.res);
     if (c < 0 || r < 0 || c >= g.nx || r >= g.ny) return 0;
     return frame[r * g.nx + c];
   }
@@ -612,7 +697,8 @@
     if (k < 0) {
       const now = Date.now() / 1000; let best = Infinity;
       ds.idx.forEach((i, j) => { const d = Math.abs(ds.times[i] - now); if (d < best) { best = d; k = j; } });
-      if (fieldById(S.field).accum && k === 0 && ds.idx.length > 1) k = 1;
+      const f0 = fieldById(S.field);
+      if ((f0.accum || f0.derived) && k === 0 && ds.idx.length > 1) k = 1;
     }
     sl.value = Math.max(0, k);
     renderTicks();
@@ -640,16 +726,65 @@
     for (let q = 0; q < 4; q++) if (!Number.isNaN(v[q])) { s += v[q] * w[q]; ws += w[q]; }
     return ws > 0.25 ? s / ws : NaN;
   }
+  // Precip type for any Open-Meteo model: average rate over the last step, split into rain / snow / mix
+  // by how much of it fell as snow (Open-Meteo snowfall is snow depth; water is about 1/7 of it).
+  // Shown radar-style with Z = 200 R^1.6 so it reads like the radar layers.
+  let ptCache = null;
+  function ptypeGrid(j) {
+    if (!cur || cur.radar || j < 1) return null;
+    if (ptCache && ptCache.ds === cur && ptCache.j === j) return ptCache;
+    const P = cur.vals.precip, Sn = cur.vals.snow, Tm = cur.vals.temp;
+    if (!P) return null;
+    const i = cur.idx[j], i0 = cur.idx[j - 1], hrs = Math.max(1, (cur.times[i] - cur.times[i0]) / 3600);
+    const n = cur.grid.nx * cur.grid.ny, dbz = new Float32Array(n), typ = new Uint8Array(n), rate = new Float32Array(n);
+    for (let p = 0; p < n; p++) {
+      const pr = (P[i][p] - P[i0][p]) / hrs; // in/h
+      rate[p] = pr;
+      if (Number.isNaN(pr)) { dbz[p] = NaN; continue; }
+      const mm = pr * 25.4;
+      dbz[p] = mm >= 0.1 ? 10 * Math.log10(200 * Math.pow(mm, 1.6)) : 0;
+      let frac = NaN;
+      if (Sn && pr > 0) { const sw = (Sn[i][p] - Sn[i0][p]) / hrs / 7; frac = sw / pr; }
+      if (Number.isNaN(frac) && Tm) { const t = Tm[i][p]; frac = t <= 32 ? 1 : t >= 37 ? 0 : 0.5; }
+      typ[p] = frac >= 0.66 ? 1 : frac > 0.25 ? 2 : 0;
+    }
+    ptCache = { ds: cur, j, dbz, typ, rate };
+    return ptCache;
+  }
+  function nearestCell(g, lon, lat) {
+    let x = lon; if (x < g.w) x += 360; if (x > g.e && x - 360 >= g.w) x -= 360;
+    const i = Math.round(((x - g.w) / (g.e - g.w)) * (g.nx - 1)), j = Math.round(((g.n - lat) / (g.n - g.s)) * (g.ny - 1));
+    return i < 0 || j < 0 || i >= g.nx || j >= g.ny ? -1 : j * g.nx + i;
+  }
   function paintField() {
     if (!cur || !pix) return null;
+    if (S.field === "ptype" && !cur.radar) {
+      const pg = ptypeGrid(+$("slider").value);
+      if (!pg) return null;
+      const fw = pix.fw, fh = pix.fh, g = cur.grid;
+      if (!fieldCanvas || fieldCanvas.width !== fw || fieldCanvas.height !== fh) { fieldCanvas = document.createElement("canvas"); fieldCanvas.width = fw; fieldCanvas.height = fh; }
+      const fx = fieldCanvas.getContext("2d"), img = fx.createImageData(fw, fh), d = img.data;
+      for (let p = 0, n = fw * fh; p < n; p++) {
+        const lon = pix[p * 2], lat = pix[p * 2 + 1];
+        const z = sampleAt(pg.dbz, g, lon, lat);
+        if (!(z >= 5)) continue;
+        const c = nearestCell(g, lon, lat);
+        if (c < 0) continue;
+        const code = 1 + pg.typ[c] * 80 + Math.min(74, Math.floor(z - 5)), k = p * 4, q = code * 4;
+        d[k] = RADAR_LUT[q]; d[k + 1] = RADAR_LUT[q + 1]; d[k + 2] = RADAR_LUT[q + 2]; d[k + 3] = RADAR_LUT[q + 3];
+      }
+      fx.putImageData(img, 0, 0);
+      return fieldCanvas;
+    }
     if (cur.radar) {
       const frame = cur.frames[cur.idx[+$("slider").value]];
       if (!frame) return null;
       const fw = pix.fw, fh = pix.fh, g = cur.grid;
       if (!fieldCanvas || fieldCanvas.width !== fw || fieldCanvas.height !== fh) { fieldCanvas = document.createElement("canvas"); fieldCanvas.width = fw; fieldCanvas.height = fh; }
       const fx = fieldCanvas.getContext("2d"), img = fx.createImageData(fw, fh), d = img.data;
+      const smooth = g.res >= 0.1; // GFS/ECMWF (25 km) and the whole-US HRRR layer: blend between points
       for (let p = 0, n = fw * fh; p < n; p++) {
-        const code = radarAt(frame, g, pix[p * 2], pix[p * 2 + 1]);
+        const code = smooth ? radarSmooth(frame, g, pix[p * 2], pix[p * 2 + 1]) : radarAt(frame, g, pix[p * 2], pix[p * 2 + 1]);
         if (!code) continue;
         const k = p * 4, q = code * 4; d[k] = RADAR_LUT[q]; d[k + 1] = RADAR_LUT[q + 1]; d[k + 2] = RADAR_LUT[q + 2]; d[k + 3] = RADAR_LUT[q + 3];
       }
@@ -683,14 +818,14 @@
     if (fc) { ctx.imageSmoothingEnabled = true; ctx.drawImage(fc, 0, 0, canvas.width, canvas.height); }
     if (lineCanvas) ctx.drawImage(lineCanvas, 0, 0);
     const f = fieldById(S.field);
-    if (cur && !cur.radar && !cur.vals[f.id]) showStatus(`${cur.model.name} doesn't provide ${f.name.toLowerCase()}.`, true);
+    if (cur && !cur.radar && !f.derived && !cur.vals[f.id]) showStatus(`${cur.model.name} doesn't provide ${f.name.toLowerCase()}.`, true);
     else if ($("status").dataset.kind === "field") hideStatus();
     updateTip();
   }
 
   function renderLegend() {
     const f = fieldById(S.field), b = f.bands;
-    if (f.noaa) {
+    if (f.noaa || f.derived) {
       const bar = (t) => { const cols = []; for (let l = 0; l <= 60; l += 5) cols.push(`<span style="background:rgb(${t.ramp[l].join(",")})"></span>`); return cols.join(""); };
       $("legend").innerHTML = RADAR_TYPES.map((t, i) => `<div style="flex:1"><div class="ticks" style="margin:0 0 3px;color:#e6edf7">${t.name}</div><div class="bar">${bar(t)}</div>${i === 0 ? '<div class="ticks"><span>5</span><span>35</span><span>65</span></div>' : '<div class="ticks"><span>&nbsp;</span></div>'}</div>`).join("") + '<span class="u">dBZ</span>';
       return;
@@ -714,6 +849,19 @@
       tip.hidden = false;
       tip.style.left = Math.min(W - 60, Math.max(60, xy[0])) + "px"; tip.style.top = xy[1] + "px";
       tip.innerHTML = `${rr ? rr.dbz + " dBZ · " + rr.type : "No echo"}<small>${S.point.lat.toFixed(2)}, ${S.point.lon.toFixed(2)}</small>`;
+      return;
+    }
+    if (f.derived && cur && !cur.radar) {
+      const pg = ptypeGrid(+$("slider").value);
+      let txt = "—";
+      if (pg) {
+        const r = sampleAt(pg.rate, cur.grid, S.point.lon, S.point.lat), c = nearestCell(cur.grid, S.point.lon, S.point.lat);
+        const x = S.units === "si" ? r * 25.4 : r;
+        txt = !(r > 0.002) ? "Dry" : `${S.units === "si" ? x.toFixed(1) : x.toFixed(2)} ${unitOf(f)} · ${["rain", "snow", "mix"][pg.typ[c] || 0]}`;
+      }
+      tip.hidden = false;
+      tip.style.left = Math.min(W - 60, Math.max(60, xy[0])) + "px"; tip.style.top = xy[1] + "px";
+      tip.innerHTML = `${txt}<small>${S.point.lat.toFixed(2)}, ${S.point.lon.toFixed(2)}</small>`;
       return;
     }
     if (cur && !cur.radar && cur.vals[f.id]) v = sampleAt(cur.vals[f.id][cur.idx[+$("slider").value]], cur.grid, S.point.lon, S.point.lat);
@@ -768,7 +916,7 @@
     $("play").setAttribute("aria-label", "Pause loop");
     playTimer = setInterval(() => {
       const sl = $("slider");
-      const first = fieldById(S.field).accum && +sl.max > 0 ? 1 : 0;
+      const first = (fieldById(S.field).accum || fieldById(S.field).derived) && +sl.max > 0 ? 1 : 0;
       sl.value = +sl.value >= +sl.max ? first : +sl.value + 1;
       onTime();
     }, 450);
@@ -792,7 +940,7 @@
   }
   function renderFieldChips() {
     const box = $("fieldChips"); box.innerHTML = "";
-    for (const f of FIELDS.filter((x) => !x.noaa || S.model === HRRR)) box.appendChild(chip(f.name, f.id === S.field, () => {
+    for (const f of FIELDS.filter((x) => !x.noaa || radarSrc())) box.appendChild(chip(f.noaa ? radarSrc().label : f.name, f.id === S.field, () => {
       const was = isRadar();
       S.field = f.id; store.set("field", f.id); renderFieldChips(); renderHeader(); renderLegend();
       if (was !== isRadar() && S.tab === "map") loadData(); else draw();
@@ -805,7 +953,7 @@
     for (const m of list) box.appendChild(chip(`${m.name}${m.ai ? ' <span class="ai">AI</span>' : ""} <span class="km">${m.km} km</span>`, m.id === S.model, () => {
       if (m.id === S.model) return;
       S.model = m.id; S.run = "latest"; store.set("model", m.id);
-      if (S.field === "radar" && m.id !== HRRR) { S.field = "precip"; store.set("field", S.field); renderLegend(); }
+      if (S.field === "radar" && !RADAR_SOURCES[m.id]) { S.field = "ptype"; store.set("field", S.field); renderLegend(); }
       renderFieldChips(); renderModelChips(); renderHeader(); loadData();
     }, `${m.org} · ${m.km} km grid`));
     const sel = box.querySelector('[aria-pressed="true"]'); if (sel) sel.scrollIntoView({ inline: "center", block: "nearest" });
@@ -827,7 +975,8 @@
   }
   function renderHeader() {
     const m = modelById(S.model), f = fieldById(S.field), r = regionById(S.region);
-    $("title").textContent = S.tab === "point" ? `${f.name} · all models` : `${m.name} · ${f.name}`;
+    const fname = f.noaa && radarSrc() ? radarSrc().label : f.name;
+    $("title").textContent = S.tab === "point" ? `${f.name} · all models` : `${m.name} · ${fname}`;
     $("res").textContent = S.tab === "point" ? "" : `${m.km} km`;
     $("regionName").textContent = r.name;
     $("favBtn").setAttribute("aria-pressed", S.favs.includes(r.id) ? "true" : "false");
@@ -843,7 +992,7 @@
       const pick = list.find((m) => m.id === "ncep_hrrr_conus" && covers(m)) || list.find((m) => m.domain && covers(m)) || list.find((m) => m.id === "ecmwf_ifs");
       S.model = pick.id; store.set("model", S.model); S.run = "latest";
     }
-    if (S.field === "radar" && S.model !== HRRR) { S.field = "precip"; store.set("field", S.field); renderLegend(); }
+    if (S.field === "radar" && !radarSrc()) { S.field = "ptype"; store.set("field", S.field); renderLegend(); }
     S.point = null; store.set("point", null);
     renderHeader(); renderFieldChips(); renderModelChips(); setupProjection(); cur = null; draw(); loadData();
     if (S.tab === "point") loadPoint();
@@ -918,12 +1067,12 @@
   // ---------- Point view ----------
   const pointCache = new Map();
   async function loadPoint() {
-    const f = fieldById(S.field === "radar" ? "precip" : S.field);
+    const f = fieldById(S.field === "radar" || S.field === "ptype" ? "precip" : S.field);
     const r = regionById(S.region);
     const pt = S.point || { lon: +center(r.bbox)[0].toFixed(3), lat: +center(r.bbox)[1].toFixed(3) };
     const list = MODELS.filter((m) => inBox(pt.lon, pt.lat, m.domain));
     $("ptTitle").textContent = `${f.name} · ${S.point ? pt.lat.toFixed(2) + ", " + pt.lon.toFixed(2) : r.name + " (center)"}`;
-    $("ptSub").textContent = (S.point ? "Spot you tapped on the map." : "Tap the map to choose a spot.") + (S.field === "radar" ? " Radar has no point view, so this shows total precip." : "");
+    $("ptSub").textContent = (S.point ? "Spot you tapped on the map." : "Tap the map to choose a spot.") + (S.field === "radar" || S.field === "ptype" ? " Radar and precip type have no point view, so this shows total precip." : "");
     const days = Math.min(16, S.days);
     const key = [f.v, pt.lat, pt.lon, days, Math.floor(Date.now() / 1800e3)].join("|");
     let j = pointCache.get(key);
@@ -1030,7 +1179,7 @@
     if (!modelsForRegion(regionById(S.region)).some((m) => m.id === S.model)) { S.model = modelsForRegion(regionById(S.region))[0].id; }
     // The app always opens on HRRR forecast radar where HRRR covers the region.
     if (modelsForRegion(regionById(S.region)).some((m) => m.id === HRRR)) { S.model = HRRR; S.field = "radar"; }
-    else if (S.field === "radar") S.field = "precip";
+    else if (S.field === "radar" && !radarSrc()) S.field = "ptype";
     renderHeader(); renderFieldChips(); renderModelChips(); renderLegend();
     setupProjection(); draw();
     try { await loadGeo(); setupProjection(); draw(); } catch (e) { console.warn("Borders failed to load", e); }
