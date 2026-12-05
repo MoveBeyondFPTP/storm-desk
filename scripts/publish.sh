@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Publishes OUT_DIR to the data branch as a single commit with no history, so old runs don't pile up.
+# Called after the HRRR step and again after the GFS/ECMWF step.
 # Safe to call more than once in a job: later calls amend the same commit.
 set -euo pipefail
 cd "$1"
