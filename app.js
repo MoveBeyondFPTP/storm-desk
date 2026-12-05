@@ -457,14 +457,16 @@
     const latest = run.key === "latest";
     const base = latest ? "https://api.open-meteo.com/v1/forecast" : "https://single-runs-api.open-meteo.com/v1/forecast";
     const runParam = latest ? "" : "&run=" + isoHour(run.init);
-    const timeParam = `&start_hour=${isoHour(run.init)}&end_hour=${isoHour(run.init + hours * 3600)}`;
+    // Latest runs: ask for just the hours we want. Past runs (single-runs API) don't accept start/end
+    // hours and always return the whole run; ask for a length if the API takes it, else trim here.
+    let timeParam = latest ? `&start_hour=${isoHour(run.init)}&end_hour=${isoHour(run.init + hours * 3600)}` : `&forecast_hours=${hours + 1}`;
     const N = grid.lats.length, CH = 100;
     const used = usedToday();
     if (used + N > 9500) { showStatus(`Today's free allowance is nearly used (${used.toLocaleString()} of 10,000). Saved runs still open; new ones resume after 00Z.`, true); return; }
     if (used > 7000 && S.detail > 100) { S.detail = 100; store.set("detail", 100); return loadData(); }
     const chunks = [];
     for (let i = 0; i < N; i += CH) chunks.push([i, Math.min(N, i + CH)]);
-    let done = 0, fresh = 0;
+    let done = 0, fresh = 0, failed = false;
     showStatus(`Loading ${m.name} ${zHour(run.init)} · ${N} points…`);
     const results = new Array(chunks.length);
     try {
@@ -474,22 +476,29 @@
           const c = next++;
           const [a, b] = chunks[c];
           const url = `${base}?latitude=${grid.lats.slice(a, b).join(",")}&longitude=${grid.lons.slice(a, b).join(",")}&hourly=${VARS.join(",")}&models=${m.id}${runParam}${timeParam}${API_UNITS}`;
-          const j = await fetchChunk(url, signal);
+          let j;
+          try { j = await fetchChunk(url, signal); }
+          catch (e) {
+            if (latest || !/forecast_hours/.test(e.message) || !/&forecast_hours=/.test(url)) throw e;
+            timeParam = ""; // this API won't take a length: ask for the whole run and trim it here
+            j = await fetchChunk(url.replace(/&forecast_hours=\d+/, ""), signal);
+          }
           if (!j.__cached) fresh += b - a;
           results[c] = Array.isArray(j.body) ? j.body : [j.body];
           done++;
-          if (token === loadToken) showStatus(`Loading ${m.name} ${zHour(run.init)} · ${Math.round((done / chunks.length) * 100)}%`);
+          if (token === loadToken && !failed) showStatus(`Loading ${m.name} ${zHour(run.init)} · ${Math.round((done / chunks.length) * 100)}%`);
         }
       };
       await Promise.all([worker(), worker(), worker()]);
       addUsage(fresh);
     } catch (e) {
+      failed = true;
       if (signal.aborted || token !== loadToken) return;
       showStatus(`Couldn't load ${m.name} ${zHour(run.init)}: ${e.message}`, true);
       cur = null; draw(); return;
     }
     if (token !== loadToken) return;
-    const ds = buildDataset(results.flat(), grid, m, run, meta);
+    const ds = buildDataset(results.flat(), grid, m, { ...run, last: run.init + hours * 3600 }, meta);
     dataCache.set(key, ds);
     if (dataCache.size > 10) dataCache.delete(dataCache.keys().next().value);
     useDataset(ds);
@@ -683,7 +692,7 @@
     }
     const step = Math.max(m.step, meta.step || 1) * 3600;
     const idx = [];
-    times.forEach((t, i) => { if (t >= run.init && (t - run.init) % step === 0) idx.push(i); });
+    times.forEach((t, i) => { if (t >= run.init && (!run.last || t <= run.last) && (t - run.init) % step === 0) idx.push(i); });
     return { grid, times, vals, idx, model: m, run, guessed: !!meta.guessed };
   }
 
