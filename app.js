@@ -96,6 +96,19 @@
     ecmwf_ifs: { dir: "ecmwf/", kind: "global", label: "Radar-style", note: "ECMWF · rate & type (no radar in open data)" },
   };
   const radarSrc = () => RADAR_SOURCES[S.model];
+  // Full-detail maps for the Colorado area, built by the job from NOAA's and ECMWF's own files.
+  const DETAIL = {
+    ncep_hrrr_conus: { dir: "co/hrrr/", note: "NOAA · full 3 km grid (Colorado area)" },
+    ecmwf_ifs: { dir: "co/ecmwf/", note: "ECMWF · full 0.1° grid (Colorado area)" },
+  };
+  const DETAIL_DOMAIN = [-111, 34.5, -100.5, 43.5];
+  const DETAIL_FIELDS = ["temp", "precip", "snow", "ptype"];
+  function useDetail() {
+    if (!DETAIL[S.model] || !DETAIL_FIELDS.includes(S.field)) return false;
+    const b = regionById(S.region).bbox, d = DETAIL_DOMAIN;
+    return b[0] >= d[0] && b[1] >= d[1] && b[2] <= d[2] && b[3] <= d[3];
+  }
+  const sourceKind = () => (isRadar() ? "radar" : useDetail() ? "detail" : "om");
   const isRadar = () => S.field === "radar" && !!radarSrc();
   function radarRamp(anchors) {
     const out = new Array(75);
@@ -441,6 +454,11 @@
     const m = modelById(S.model);
     stopPlay();
     if (isRadar()) return loadRadar(token, signal);
+    if (useDetail()) return loadDetail(token, signal);
+    return loadOpenMeteo(token, signal);
+  }
+  async function loadOpenMeteo(token, signal) {
+    const m = modelById(S.model);
     showStatus(`Checking latest ${m.name} run…`);
     const meta = await getMeta(m);
     if (token !== loadToken) return;
@@ -658,6 +676,73 @@
     const type = near ? Math.floor((near - 1) / 80) : 0;
     return 1 + type * 80 + Math.min(74, Math.floor(z - 5));
   }
+  // ---------- Colorado full-detail maps ----------
+  const detailManifests = {};
+  async function getDetailManifest(force) {
+    const src = DETAIL[S.model], c = detailManifests[src.dir];
+    if (!force && c && Date.now() - c.at < 3 * 60e3) return c.v;
+    const r = await fetch(RADAR_BASE + src.dir + "manifest.json?cb=" + Math.floor(Date.now() / 60e3), { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status === 404 ? "the full-detail maps are still being built for the first time" : "HTTP " + r.status);
+    const v = await r.json();
+    detailManifests[src.dir] = { at: Date.now(), v };
+    return v;
+  }
+  // Frames are decoded only when shown (a full HRRR run would be ~90 MB as numbers).
+  function lazyFrames(raw, spec, n, T) {
+    const cache = new Map();
+    const get = (t) => {
+      if (cache.has(t)) return cache.get(t);
+      const src = spec.dtype === "u1" ? raw.subarray(t * n, (t + 1) * n) : new Uint16Array(raw.buffer, raw.byteOffset + t * n * 2, n);
+      const out = new Float32Array(n);
+      for (let p = 0; p < n; p++) { const q = src[p]; out[p] = q === spec.missing ? NaN : q * spec.scale + spec.offset; }
+      cache.set(t, out); if (cache.size > 8) cache.delete(cache.keys().next().value);
+      return out;
+    };
+    return new Proxy({ length: T }, { get: (o, k) => (k === "length" ? T : typeof k === "string" && /^\d+$/.test(k) ? get(+k) : o[k]) });
+  }
+  async function loadDetail(token, signal) {
+    const src = DETAIL[S.model], m = modelById(S.model);
+    showStatus(`Checking latest ${m.name} run…`);
+    let man;
+    try { man = await getDetailManifest(); }
+    catch (e) {
+      // Fall back to Open-Meteo if the detail layer isn't there.
+      if (token !== loadToken) return;
+      console.warn("Detail maps unavailable:", e.message);
+      return loadOpenMeteo(token, signal);
+    }
+    if (token !== loadToken) return;
+    if (!man.runs || !man.runs.length) return loadOpenMeteo(token, signal);
+    const runs = man.runs.map((r, i) => ({ key: i === 0 ? "latest" : String(r.init), init: r.init, info: r }));
+    const every = runs.length > 1 ? Math.max(1, Math.round((runs[0].init - runs[runs.length - 1].init) / 3600 / (runs.length - 1))) : 1;
+    const run = runs.find((r) => r.key === S.run) || runs[0];
+    S.run = run.key;
+    renderRunChips(runs, { every, guessed: false });
+    $("modelNote").textContent = src.note;
+    const info = run.info, g = man.grid, T = info.steps.length, n = g.nx * g.ny;
+    const key = ["detail", src.dir, info.id, T].join("|");
+    if (dataCache.has(key)) { useDataset(dataCache.get(key)); hideStatus(); return; }
+    showStatus(`Loading ${m.name} ${zHour(info.init)} (full detail)…`);
+    const vals = {};
+    try {
+      await Promise.all(["temp", "precip", "snow"].map(async (name) => {
+        const raw = await gunzip(`${RADAR_BASE}${src.dir}runs/${info.id}/${name}.bin.gz?s=${T}`, signal);
+        vals[name] = lazyFrames(raw, man.fields[name], n, T);
+      }));
+    } catch (e) {
+      if (signal.aborted || token !== loadToken) return;
+      showStatus(`Couldn't load ${m.name} detail: ${e.message}`, true); cur = null; draw(); return;
+    }
+    if (token !== loadToken) return;
+    const grid = { w: g.lon0, n: g.lat0, e: g.lon0 + (g.nx - 1) * g.d, s: g.lat0 - (g.ny - 1) * g.d, nx: g.nx, ny: g.ny };
+    const times = info.steps.map((h) => info.init + h * 3600);
+    const ds = { grid, times, vals, idx: times.map((_, i) => i), model: m, run: { key: run.key, init: info.init }, guessed: false, detail: true };
+    dataCache.set(key, ds);
+    if (dataCache.size > 10) dataCache.delete(dataCache.keys().next().value);
+    useDataset(ds);
+    hideStatus();
+  }
+
   function radarAt(frame, g, lon, lat) {
     let x = lon; if (x < g.w) x += 360; else if (x >= g.w + 360) x -= 360;
     const c = Math.floor((x - g.w) / g.res), r = Math.floor((g.n - lat) / g.res);
@@ -746,15 +831,18 @@
     if (!P) return null;
     const i = cur.idx[j], i0 = cur.idx[j - 1], hrs = Math.max(1, (cur.times[i] - cur.times[i0]) / 3600);
     const n = cur.grid.nx * cur.grid.ny, dbz = new Float32Array(n), typ = new Uint8Array(n), rate = new Float32Array(n);
+    const Pi = P[i], Pi0 = P[i0], Si = Sn && Sn[i], Si0 = Sn && Sn[i0], Ti = Tm && Tm[i];
     for (let p = 0; p < n; p++) {
-      const pr = (P[i][p] - P[i0][p]) / hrs; // in/h
+      const pr = (Pi[p] - Pi0[p]) / hrs; // in/h
       rate[p] = pr;
       if (Number.isNaN(pr)) { dbz[p] = NaN; continue; }
       const mm = pr * 25.4;
       dbz[p] = mm >= 0.1 ? 10 * Math.log10(200 * Math.pow(mm, 1.6)) : 0;
       let frac = NaN;
-      if (Sn && pr > 0) { const sw = (Sn[i][p] - Sn[i0][p]) / hrs / 7; frac = sw / pr; }
-      if (Number.isNaN(frac) && Tm) { const t = Tm[i][p]; frac = t <= 32 ? 1 : t >= 37 ? 0 : 0.5; }
+      // Open-Meteo snowfall is ~7:1 snow-to-water; the detail maps use 10:1.
+      // Very light totals are too coarse in the stored data to split reliably; use temperature then.
+      if (Si && pr > 0 && !(cur.detail && pr * hrs < 0.03)) { const sw = (Si[p] - Si0[p]) / hrs / (cur.detail ? 10 : 7); frac = sw / pr; }
+      if (Number.isNaN(frac) && Ti) { const t = Ti[p]; frac = t <= 32 ? 1 : t >= 37 ? 0 : 0.5; }
       typ[p] = frac >= 0.66 ? 1 : frac > 0.25 ? 2 : 0;
     }
     ptCache = { ds: cur, j, dbz, typ, rate };
@@ -950,9 +1038,9 @@
   function renderFieldChips() {
     const box = $("fieldChips"); box.innerHTML = "";
     for (const f of FIELDS.filter((x) => !x.noaa || radarSrc())) box.appendChild(chip(f.noaa ? radarSrc().label : f.name, f.id === S.field, () => {
-      const was = isRadar();
+      const was = sourceKind();
       S.field = f.id; store.set("field", f.id); renderFieldChips(); renderHeader(); renderLegend();
-      if (was !== isRadar() && S.tab === "map") loadData(); else draw();
+      if (was !== sourceKind() && S.tab === "map") { S.run = "latest"; loadData(); } else draw();
       if (S.tab === "point") loadPoint();
     }));
   }
@@ -1174,6 +1262,10 @@
   // When the app comes back to the front, pick up a newer run if one is out.
   document.addEventListener("visibilitychange", async () => {
     if (document.visibilityState !== "visible" || S.run !== "latest" || !cur) return;
+    if (useDetail()) {
+      try { const man = await getDetailManifest(true); if (man.runs[0] && (man.runs[0].init > cur.run.init || man.runs[0].steps.length > cur.times.length) && S.run === "latest") loadData(); } catch (e) {}
+      return;
+    }
     if (isRadar()) {
       try { const man = await getRadarManifest(true); if (man.runs[0] && (man.runs[0].init > cur.run.init || (man.runs[0].hours && man.runs[0].hours + 1 > cur.times.length && S.run === "latest"))) loadData(); } catch (e) {}
       return;
