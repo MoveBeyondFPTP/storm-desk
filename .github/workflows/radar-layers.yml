@@ -48,20 +48,19 @@ jobs:
         continue-on-error: true
         run: python3 scripts/hrrr_radar.py out
 
+      - name: Publish HRRR
+        if: steps.hrrr.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/publish.sh out
+
       - name: Build GFS radar and ECMWF radar-style layers
         id: global
         continue-on-error: true
         run: python3 scripts/global_radar.py out gfs ecmwf
 
-      - name: Publish to the data branch
-        if: steps.hrrr.outputs.changed == 'true' || steps.global.outputs.changed == 'true'
-        run: |
-          cd out
-          [ -e .git ] || git init -q
-          git config user.name "Storm Desk radar"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # A fresh commit with no history each time, so old runs don't pile up in the repo.
-          git checkout -q --orphan publish
-          git add -A
-          git commit -q -m "Radar layers $(date -u +%Y-%m-%dT%H:%MZ)"
-          git push -q --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" publish:data
+      - name: Publish GFS and ECMWF
+        if: steps.global.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/publish.sh out

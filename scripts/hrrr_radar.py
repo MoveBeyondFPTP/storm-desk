@@ -69,8 +69,24 @@ def file_url(init, fh):
     return "%s/hrrr.%s/conus/hrrr.t%02dz.wrfsfcf%02d.grib2" % (BUCKET, init.strftime("%Y%m%d"), init.hour, fh)
 
 
+FIRST_PUBLISH = 18  # publish a run once its first 18 hours are out, then fill in the rest
+
+
 def run_complete(init):
     return http(file_url(init, run_hours(init.hour)) + ".idx") is not None
+
+
+def hours_available(init):
+    """Last forecast hour on the bucket (checked at 18, then every 6 h up to the end)."""
+    full = run_hours(init.hour)
+    if http(file_url(init, full) + ".idx") is not None:
+        return full
+    best = -1
+    for fh in range(FIRST_PUBLISH, full, 6):
+        if http(file_url(init, fh) + ".idx") is None:
+            break
+        best = fh
+    return best
 
 
 def fetch_fields(init, fh):
@@ -149,9 +165,9 @@ def encode(refc, rain, snow, frz, ice):
     return np.where(dbz >= MIN_DBZ, code, 0).astype(np.uint8)
 
 
-def process_run(init, out_dir):
+def process_run(init, out_dir, hours=None):
     rid = init.strftime("%Y%m%d%H")
-    hours = run_hours(init.hour)
+    hours = run_hours(init.hour) if hours is None else hours
     log("run", rid, "hours", hours)
     rg = fine_idx = coarse_idx = None
     fine_frames, coarse_frames = [], []
@@ -182,8 +198,11 @@ def process_run(init, out_dir):
             with gzip.open(os.path.join(d, "t_%s.bin.gz" % name), "wb", 6) as f:
                 f.write(np.ascontiguousarray(block).tobytes())
             tiles.append(name)
+    for name in os.listdir(d):  # drop tiles left from an earlier, shorter pass that are now empty
+        if name.startswith("t_") and name[2:-7] not in tiles:
+            os.remove(os.path.join(d, name))
     log("  wrote", len(tiles), "tiles")
-    return {"id": rid, "init": int(init.timestamp()), "hours": hours, "tiles": tiles}
+    return {"id": rid, "init": int(init.timestamp()), "hours": hours, "full": run_hours(init.hour), "tiles": tiles}
 
 
 def main(out_dir):
@@ -193,35 +212,54 @@ def main(out_dir):
     have = {r["id"] for r in manifest["runs"]}
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
-    latest = None
+    runs = {r["id"]: r for r in manifest["runs"]}
+    # Newest run with at least its first 18 hours out (a run starts appearing ~50 min after its hour).
+    latest, latest_hours = None, -1
     for back in range(1, 7):
         t = now - timedelta(hours=back)
-        if t.strftime("%Y%m%d%H") in have or run_complete(t):
-            latest = t
+        r = runs.get(t.strftime("%Y%m%d%H"))
+        if r and r["hours"] >= r.get("full", r["hours"]):
+            latest, latest_hours = t, r["hours"]
+            break
+        h = hours_available(t)
+        if h >= FIRST_PUBLISH:
+            latest, latest_hours = t, h
             break
     if latest is None:
-        log("no complete run found")
+        log("no run with %d hours out yet" % FIRST_PUBLISH)
         return False
     wanted = [latest] + [latest - timedelta(hours=h) for h in range(1, KEEP_HOURS + 1)
                          if (latest - timedelta(hours=h)).hour % KEEP_EVERY == 0]
-    todo = [t for t in wanted if t.strftime("%Y%m%d%H") not in have][:MAX_RUNS_PER_JOB]
-    if not todo:
-        log("up to date; latest", latest.strftime("%Y%m%d%H"))
-        return False
-    runs = {r["id"]: r for r in manifest["runs"]}
+    changed = False
+    # Newest run: build it, or extend it if more hours have come out since the last pass.
+    lid = latest.strftime("%Y%m%d%H")
+    if lid not in runs or runs[lid]["hours"] < latest_hours:
+        try:
+            runs[lid] = process_run(latest, out_dir, latest_hours)
+            changed = True
+        except Exception as e:
+            log("FAILED", lid, e)
+    # Older runs: fill in ones that are missing or were published before they were complete.
+    todo = [t for t in wanted[1:] if t.strftime("%Y%m%d%H") not in runs or
+            runs[t.strftime("%Y%m%d%H")]["hours"] < runs[t.strftime("%Y%m%d%H")].get("full", 0)][:MAX_RUNS_PER_JOB]
     for t in todo:
-        if not run_complete(t):
-            log("not complete yet", t.strftime("%Y%m%d%H"))
+        h = hours_available(t)
+        if h < FIRST_PUBLISH:
             continue
         try:
-            r = process_run(t, out_dir)
-            runs[r["id"]] = r
+            runs[t.strftime("%Y%m%d%H")] = process_run(t, out_dir, h)
+            changed = True
         except Exception as e:
             log("FAILED", t.strftime("%Y%m%d%H"), e)
+    if not changed:
+        log("up to date; latest", lid, "hours", runs.get(lid, {}).get("hours"))
     keep = {t.strftime("%Y%m%d%H") for t in wanted}
     for rid in list(runs):
         if rid not in keep:
             del runs[rid]
+            changed = True
+    if not changed:
+        return False
     runs_dir = os.path.join(out_dir, "runs")
     if os.path.isdir(runs_dir):
         for rid in os.listdir(runs_dir):

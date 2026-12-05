@@ -1,5 +1,5 @@
 // Keeps the app working offline-ish and reuses past model runs (they never change once published).
-const SHELL = "sd-shell-v4";
+const SHELL = "sd-shell-v5";
 const RUNS = "sd-runs";
 const FILES = ["./", "index.html", "app.js", "regions.js", "manifest.webmanifest", "icon-180.png", "icon-512.png",
   "vendor/d3-array.min.js", "vendor/d3-geo.min.js", "vendor/topojson-client.min.js", "data/countries-50m.json", "data/states-10m.json"];

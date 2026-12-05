@@ -533,7 +533,7 @@
     const [D0, A0, D1, A1] = man.domain;
     const ext = visibleExtent();
     const fine = ext[2] - ext[0] <= 9;
-    const key = ["radar", info.id, fine ? ext.join(",") : "conus"].join("|");
+    const key = ["radar", info.id, info.hours, fine ? ext.join(",") : "conus"].join("|");
     if (dataCache.has(key)) { useDataset(dataCache.get(key)); hideStatus(); return; }
     let grid, frames;
     try {
@@ -552,7 +552,7 @@
         let done = 0;
         showStatus(`Loading HRRR radar ${zHour(info.init)}…`);
         await Promise.all(want.map(async ([name, tx, ty]) => {
-          const buf = await gunzip(`${RADAR_BASE}runs/${info.id}/t_${name}.bin.gz`, signal);
+          const buf = await gunzip(`${RADAR_BASE}runs/${info.id}/t_${name}.bin.gz?h=${info.hours}`, signal);
           for (let t = 0; t < T; t++) {
             const f = frames[t], o = t * px * px;
             for (let r = 0; r < px; r++) f.set(buf.subarray(o + r * px, o + (r + 1) * px), (ty * px + r) * W2 + tx * px);
@@ -562,7 +562,7 @@
         grid = { w: tlon0, e: tlon1, s: tlat0, n: tlat1, nx: W2, ny: H2, res };
       } else {
         showStatus(`Loading HRRR radar ${zHour(info.init)} (whole US)…`);
-        const buf = await gunzip(`${RADAR_BASE}runs/${info.id}/conus.bin.gz`, signal);
+        const buf = await gunzip(`${RADAR_BASE}runs/${info.id}/conus.bin.gz?h=${info.hours}`, signal);
         const cw = man.coarse.w, chh = man.coarse.h;
         frames = []; for (let t = 0; t < T; t++) frames.push(buf.subarray(t * cw * chh, (t + 1) * cw * chh));
         grid = { w: D0, e: D1, s: A0, n: A1, nx: cw, ny: chh, res: man.coarse.res };
@@ -1166,7 +1166,7 @@
   document.addEventListener("visibilitychange", async () => {
     if (document.visibilityState !== "visible" || S.run !== "latest" || !cur) return;
     if (isRadar()) {
-      try { const man = await getRadarManifest(true); if (man.runs[0] && man.runs[0].init > cur.run.init) loadData(); } catch (e) {}
+      try { const man = await getRadarManifest(true); if (man.runs[0] && (man.runs[0].init > cur.run.init || (man.runs[0].hours && man.runs[0].hours + 1 > cur.times.length && S.run === "latest"))) loadData(); } catch (e) {}
       return;
     }
     const m = modelById(S.model);
