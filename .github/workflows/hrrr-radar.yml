@@ -1,0 +1,61 @@
+# Builds the forecast-radar layer from NOAA's HRRR files every 15 minutes and publishes it to
+# the "data" branch, which the app reads. Keeps the newest run plus every 3rd hour's run from
+# the last 24 hours. Only new runs are downloaded; a job with nothing new ends in seconds.
+name: HRRR radar
+
+on:
+  schedule:
+    - cron: "6,21,36,51 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/hrrr-radar.yml", "scripts/hrrr_radar.py"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hrrr-radar
+  cancel-in-progress: false
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+
+      - name: Get the current data branch
+        run: |
+          if git ls-remote --exit-code --heads origin data >/dev/null; then
+            git fetch --depth 1 origin data
+            git worktree add --detach out origin/data
+          else
+            mkdir out
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install --quiet eccodes pyproj numpy
+
+      - name: Build radar tiles
+        id: build
+        run: python3 scripts/hrrr_radar.py out
+
+      - name: Publish to the data branch
+        if: steps.build.outputs.changed == 'true'
+        run: |
+          cd out
+          [ -e .git ] || git init -q
+          git config user.name "Storm Desk radar"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # A fresh commit with no history each time, so old runs don't pile up in the repo.
+          git checkout -q --orphan publish
+          git add -A
+          git commit -q -m "HRRR radar $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" publish:data
