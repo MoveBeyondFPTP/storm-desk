@@ -138,7 +138,11 @@ def ec_get(init, step, suffix, rng=None):
     known = _ec_streams.get(init)
     for st in ([known] if known else ec_streams(init)):
         for host in EC_HOSTS:
-            b = http(ec_url(host, init, step, st) + suffix, rng)
+            try:
+                b = http(ec_url(host, init, step, st) + suffix, rng)
+            except RuntimeError as e:  # e.g. a 503 from one mirror: try the other
+                log("  ecmwf:", e)
+                continue
             if b is not None:
                 _ec_streams[init] = st
                 return b
