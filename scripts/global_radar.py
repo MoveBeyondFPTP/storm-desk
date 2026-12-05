@@ -119,6 +119,7 @@ EC_HOSTS = ["https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com", "https://da
 
 
 _ec_streams = {}
+_bad_hosts = set()
 
 
 def ec_streams(init):
@@ -138,10 +139,13 @@ def ec_get(init, step, suffix, rng=None):
     known = _ec_streams.get(init)
     for st in ([known] if known else ec_streams(init)):
         for host in EC_HOSTS:
+            if host in _bad_hosts:
+                continue
             try:
-                b = http(ec_url(host, init, step, st) + suffix, rng)
-            except RuntimeError as e:  # e.g. a 503 from one mirror: try the other
-                log("  ecmwf:", e)
+                b = http(ec_url(host, init, step, st) + suffix, rng, tries=2)
+            except RuntimeError as e:  # e.g. a 503 from one mirror: skip it for the rest of this job
+                log("  ecmwf: giving up on", host, "for this job:", e)
+                _bad_hosts.add(host)
                 continue
             if b is not None:
                 _ec_streams[init] = st
@@ -233,6 +237,8 @@ def build(model, out_root, deadline):
         try:
             frames = np.zeros((len(steps), NLAT, NLON), np.uint8)
             for i, s in enumerate(steps):
+                if time.time() > deadline:
+                    raise RuntimeError("out of time mid-run; it will be redone next job")
                 frames[i] = cfg["step"](t, s)
                 if i % 24 == 0:
                     log("  %s +%dh echo cells %d" % (model, s, int((frames[i] > 0).sum())))
