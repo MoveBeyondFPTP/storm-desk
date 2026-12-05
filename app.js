@@ -1201,7 +1201,7 @@
         if (f.accum) { if (v != null) sum += v; v = raw.slice(i).some((x) => x != null) ? sum : null; }
         if (v != null) pts.push([times[i], S.units === "si" ? f.si(v) : v]);
       }
-      if (pts.length) series.push({ m, pts, color: LINE_COLORS[MODELS.indexOf(m) % LINE_COLORS.length] });
+      if (pts.length) series.push({ m, pts, color: m.id === "ncep_nbm_conus" ? "#ffffff" : LINE_COLORS[MODELS.indexOf(m) % LINE_COLORS.length], blend: m.id === "ncep_nbm_conus" });
     });
     if (!series.length) { $("ptChart").innerHTML = '<p class="note">No model provides this field here.</p>'; $("ptLegend").innerHTML = ""; $("ptTotals").innerHTML = ""; return; }
     const w = Math.max(260, $("ptChart").clientWidth || 320), h = 220, L = 34, R = 6, T = 8, B = 22;
@@ -1221,17 +1221,25 @@
       const x = X(t);
       svg += `<line x1="${x}" x2="${x}" y1="${T}" y2="${h - B}" stroke="#1e2a44"/><text x="${x + 3}" y="${h - 6}" fill="#9fb0cc" font-size="10">${new Date(t * 1000).toLocaleDateString([], { weekday: "short" })}</text>`;
     }
-    for (const s of series) svg += `<polyline fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" points="${s.pts.map((p) => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join(" ")}"/>`;
+    // The National Blend of Models is drawn last, thick and white with a dark edge, so it stands out.
+    const ordered = [...series.filter((s) => !s.blend), ...series.filter((s) => s.blend)];
+    for (const s of ordered) {
+      const pts = s.pts.map((p) => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join(" ");
+      if (s.blend) svg += `<polyline fill="none" stroke="#0b1220" stroke-width="6.5" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/><polyline fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
+      else svg += `<polyline fill="none" stroke="${s.color}" stroke-width="1.6" stroke-opacity=".85" stroke-linejoin="round" points="${pts}"/>`;
+    }
     svg += "</svg>";
     $("ptChart").innerHTML = svg;
-    $("ptLegend").innerHTML = series.map((s) => `<span><i style="background:${s.color}"></i>${s.m.name}</span>`).join("");
+    $("ptLegend").innerHTML = [...series.filter((s) => s.blend), ...series.filter((s) => !s.blend)].map((s) => s.blend
+      ? `<span style="font-weight:700"><i style="background:#fff;height:5px;width:18px;box-shadow:0 0 0 1.5px #0b1220"></i>NBM (blend)</span>`
+      : `<span><i style="background:${s.color}"></i>${s.m.name}</span>`).join("");
     const u = unitOf(f), fmt = (x) => (f.id === "precip" && S.units === "us" ? x.toFixed(2) : x < 10 && f.accum ? x.toFixed(1) : Math.round(x)) + (u === "%" ? "%" : " " + u);
     if (f.accum) {
       $("ptTotTitle").textContent = "Total by end of each model's run";
-      $("ptTotals").innerHTML = series.map((s) => `<tr><td><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${s.color};margin-right:8px"></i>${s.m.name}</td><td>${fmt(s.pts[s.pts.length - 1][1])}</td></tr>`).join("");
+      $("ptTotals").innerHTML = [...series.filter((s) => s.blend), ...series.filter((s) => !s.blend)].map((s) => `<tr><td><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${s.color};margin-right:8px"></i>${s.blend ? "<b>NBM (blend)</b>" : s.m.name}</td><td>${fmt(s.pts[s.pts.length - 1][1])}</td></tr>`).join("");
     } else {
       $("ptTotTitle").textContent = "High / low over the period";
-      $("ptTotals").innerHTML = series.map((s) => { const v = s.pts.map((p) => p[1]); return `<tr><td><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${s.color};margin-right:8px"></i>${s.m.name}</td><td>${fmt(Math.max(...v))} / ${fmt(Math.min(...v))}</td></tr>`; }).join("");
+      $("ptTotals").innerHTML = [...series.filter((s) => s.blend), ...series.filter((s) => !s.blend)].map((s) => { const v = s.pts.map((p) => p[1]); return `<tr><td><i style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${s.color};margin-right:8px"></i>${s.blend ? "<b>NBM (blend)</b>" : s.m.name}</td><td>${fmt(Math.max(...v))} / ${fmt(Math.min(...v))}</td></tr>`; }).join("");
     }
   }
 
