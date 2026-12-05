@@ -2,6 +2,7 @@
 # which the app reads:
 #   HRRR  (NOAA): newest run plus every 3rd hour's run from the last 24 hours
 #   GFS   (NOAA) and ECMWF IFS (ECMWF open data): runs from the last 24 hours
+#   Colorado detail: full-grid HRRR and ECMWF snow, precip and temperature for the home area
 # Only new runs are downloaded; a job with nothing new ends in about a minute.
 name: Radar layers
 
@@ -23,7 +24,7 @@ concurrency:
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -50,6 +51,17 @@ jobs:
 
       - name: Publish HRRR
         if: steps.hrrr.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/publish.sh out
+
+      - name: Build Colorado detail maps (HRRR, ECMWF)
+        id: co
+        continue-on-error: true
+        run: python3 scripts/colorado_fields.py out hrrr ecmwf
+
+      - name: Publish Colorado detail
+        if: steps.co.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/publish.sh out
