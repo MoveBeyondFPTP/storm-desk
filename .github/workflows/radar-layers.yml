@@ -26,8 +26,6 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-        with:
-          sparse-checkout: scripts
 
       - name: Get the current data branch
         run: |

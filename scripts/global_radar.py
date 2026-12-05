@@ -118,30 +118,38 @@ def gfs_step(init, fh):
 EC_HOSTS = ["https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com", "https://data.ecmwf.int/forecasts"]
 
 
-def ec_stream(init):
-    return "oper" if init.hour in (0, 12) else "scda"
+_ec_streams = {}
+
+
+def ec_streams(init):
+    # 00/12Z runs are "oper". 06/18Z runs have been published as "scda"; try both names.
+    return ["oper"] if init.hour in (0, 12) else ["scda", "oper"]
 
 
 def ec_steps(init):
-    s = list(range(0, 145, 3))
-    return s + list(range(150, 241, 6)) if init.hour in (0, 12) else s
+    return list(range(0, 145, 3)) + list(range(150, 241, 6)) if init.hour in (0, 12) else list(range(0, 91, 3))
 
 
-def ec_url(host, init, step):
-    st = ec_stream(init)
+def ec_url(host, init, step, st):
     return "%s/%s/%02dz/ifs/0p25/%s/%s%02d0000-%dh-%s-fc" % (host, init.strftime("%Y%m%d"), init.hour, st, init.strftime("%Y%m%d"), init.hour, step, st)
 
 
 def ec_get(init, step, suffix, rng=None):
-    for host in EC_HOSTS:
-        b = http(ec_url(host, init, step) + suffix, rng)
-        if b is not None:
-            return b
+    known = _ec_streams.get(init)
+    for st in ([known] if known else ec_streams(init)):
+        for host in EC_HOSTS:
+            b = http(ec_url(host, init, step, st) + suffix, rng)
+            if b is not None:
+                _ec_streams[init] = st
+                return b
     return None
 
 
 def ec_complete(init):
-    return ec_get(init, ec_steps(init)[-1], ".index") is not None
+    ok = ec_get(init, ec_steps(init)[-1], ".index") is not None
+    if not ok:
+        log("  ecmwf: no index yet for", init.strftime("%Y%m%d%H"), "step", ec_steps(init)[-1])
+    return ok
 
 
 def ec_step(init, step):
