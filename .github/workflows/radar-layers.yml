@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Get the current data branch
         run: |
@@ -37,7 +37,7 @@ jobs:
             mkdir out
           fi
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -50,6 +50,7 @@ jobs:
         run: python3 scripts/hrrr_radar.py out
 
       - name: Publish HRRR
+        continue-on-error: true
         if: steps.hrrr.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -61,6 +62,7 @@ jobs:
         run: python3 scripts/colorado_fields.py out hrrr ecmwf
 
       - name: Publish Colorado detail
+        continue-on-error: true
         if: steps.co.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -71,8 +73,8 @@ jobs:
         continue-on-error: true
         run: python3 scripts/global_radar.py out gfs ecmwf
 
-      - name: Publish GFS and ECMWF
-        if: steps.global.outputs.changed == 'true'
+      - name: Publish everything (GFS, ECMWF, and anything an earlier publish missed)
+        if: steps.hrrr.outputs.changed == 'true' || steps.co.outputs.changed == 'true' || steps.global.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/publish.sh out

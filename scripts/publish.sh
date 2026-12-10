@@ -15,5 +15,14 @@ else
   git add -A
   git commit -q -m "Radar layers $(date -u +%Y-%m-%dT%H:%MZ)"
 fi
-git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" publish:data
-echo "published"
+# GitHub sometimes rejects a push with a server-side error; try a few times before giving up.
+for attempt in 1 2 3 4; do
+  if git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" publish:data; then
+    echo "published"
+    exit 0
+  fi
+  echo "push failed (attempt ${attempt}); retrying in $((attempt * 20)) s"
+  sleep $((attempt * 20))
+done
+echo "could not publish after 4 attempts"
+exit 1
