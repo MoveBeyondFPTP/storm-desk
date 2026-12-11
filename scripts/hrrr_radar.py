@@ -172,7 +172,16 @@ def process_run(init, out_dir, hours=None):
     rg = fine_idx = coarse_idx = None
     fine_frames, coarse_frames = [], []
     for fh in range(hours + 1):
-        msgs = fetch_fields(init, fh)
+        try:
+            msgs = fetch_fields(init, fh)
+        except RuntimeError as e:
+            # NOAA sometimes posts later hours before earlier ones. Publish up to the last unbroken
+            # hour; a later pass fills in the rest.
+            if fh <= FIRST_PUBLISH:
+                raise
+            log("  stopping at f%02d (%s); publishing f00-f%02d for now" % (fh, e, fh - 1))
+            hours = fh - 1
+            break
         dec = {k: decode(v) for k, v in msgs.items()}
         if rg is None:
             rg = Regridder(dec["REFC"][1])

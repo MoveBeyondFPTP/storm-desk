@@ -243,12 +243,22 @@ def build(model, out_root, deadline):
         log(model, "detail run", rid, "steps", len(steps))
         try:
             frames = {k: [] for k in FIELDS}
+            done_steps = []
             for s in steps:
                 if time.time() > deadline:
                     raise RuntimeError("out of time mid-run; it will be redone next job")
-                st = step_fn(t, s)
+                try:
+                    st = step_fn(t, s)
+                except RuntimeError as e:
+                    # HRRR hours can arrive out of order: keep what's unbroken, fill in later.
+                    if model != "hrrr" or s <= HR.FIRST_PUBLISH:
+                        raise
+                    log("  stopping at +%dh (%s)" % (s, e))
+                    break
+                done_steps.append(s)
                 for k in FIELDS:
                     frames[k].append(st[k])
+            steps = done_steps
             lats, lons = point_grid(res)
             frames = {k: np.stack(v).reshape(len(steps), len(lats), len(lons)) for k, v in frames.items()}
             write_run(out, rid, frames)
