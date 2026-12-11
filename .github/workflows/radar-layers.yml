@@ -48,6 +48,8 @@ jobs:
         run: pip install --quiet eccodes pyproj numpy
 
       - name: Build and publish every 15 minutes for about 4½ hours
+        env:
+          GH_TOKEN: ${{ github.token }}   # publish.sh needs it to push to the data branch
         run: bash scripts/watch.sh out 270
 
       - name: Start the next run

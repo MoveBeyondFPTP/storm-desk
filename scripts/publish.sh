@@ -3,6 +3,7 @@
 # Called after the HRRR step and again after the GFS/ECMWF step.
 # Safe to call more than once in a job: later calls amend the same commit.
 set -euo pipefail
+: "${GH_TOKEN:?GH_TOKEN is not set; publish.sh cannot push}"
 cd "$1"
 [ -e .git ] || git init -q
 git config user.name "Storm Desk radar"
