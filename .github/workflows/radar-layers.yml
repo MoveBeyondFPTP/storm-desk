@@ -1,9 +1,10 @@
-# Builds the forecast-radar layers every 15 minutes and publishes them to the "data" branch,
-# which the app reads:
-#   HRRR  (NOAA): newest run plus every 3rd hour's run from the last 24 hours
-#   GFS   (NOAA) and ECMWF IFS (ECMWF open data): runs from the last 24 hours
+# Builds the forecast-radar and detail layers and publishes them to the "data" branch, which the
+# app reads:
+#   HRRR radar (NOAA): newest run plus every 3rd hour's run from the last 24 hours
+#   GFS radar (NOAA) and ECMWF radar-style (ECMWF open data): runs from the last 24 hours
 #   Colorado detail: full-grid HRRR and ECMWF snow, precip and temperature for the home area
-# Only new runs are downloaded; a job with nothing new ends in about a minute.
+# Each run checks every 15 minutes for about 4½ hours (scripts/watch.sh), then starts the next run
+# itself. GitHub's timer below only fires a couple of times a day; it restarts the chain if it stops.
 name: Radar layers
 
 on:
@@ -16,15 +17,17 @@ on:
 
 permissions:
   contents: write
+  actions: write   # lets a run start the next one
 
+# One run at a time. A push of new code replaces the running watcher straight away.
 concurrency:
   group: hrrr-radar
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v5
 
@@ -44,37 +47,11 @@ jobs:
       - name: Install
         run: pip install --quiet eccodes pyproj numpy
 
-      - name: Build HRRR radar
-        id: hrrr
-        continue-on-error: true
-        run: python3 scripts/hrrr_radar.py out
+      - name: Build and publish every 15 minutes for about 4½ hours
+        run: bash scripts/watch.sh out 270
 
-      - name: Publish HRRR
-        continue-on-error: true
-        if: steps.hrrr.outputs.changed == 'true'
+      - name: Start the next run
+        if: always() && !cancelled()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/publish.sh out
-
-      - name: Build Colorado detail maps (HRRR, ECMWF)
-        id: co
-        continue-on-error: true
-        run: python3 scripts/colorado_fields.py out hrrr ecmwf
-
-      - name: Publish Colorado detail
-        continue-on-error: true
-        if: steps.co.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/publish.sh out
-
-      - name: Build GFS radar and ECMWF radar-style layers
-        id: global
-        continue-on-error: true
-        run: python3 scripts/global_radar.py out gfs ecmwf
-
-      - name: Publish everything (GFS, ECMWF, and anything an earlier publish missed)
-        if: steps.hrrr.outputs.changed == 'true' || steps.co.outputs.changed == 'true' || steps.global.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/publish.sh out
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run radar-layers.yml --ref main -R ${{ github.repository }}
