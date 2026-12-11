@@ -254,6 +254,9 @@ def main(out_dir):
     if not changed:
         log("up to date; latest", lid, "hours", runs.get(lid, {}).get("hours"))
     keep = {t.strftime("%Y%m%d%H") for t in wanted}
+    # If the newest run failed to build, never let that push out the last run that did build.
+    if runs:
+        keep.add(max(runs.values(), key=lambda r: r["init"])["id"])
     for rid in list(runs):
         if rid not in keep:
             del runs[rid]

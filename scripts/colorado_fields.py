@@ -260,6 +260,8 @@ def build(model, out_root, deadline):
         except Exception as e:
             log(model, "detail FAILED", rid, e)
     keep = {t.strftime("%Y%m%d%H") for t in wanted}
+    if runs:  # keep the newest run that built, even if a newer one failed
+        keep.add(max(runs.values(), key=lambda r: r["init"])["id"])
     for rid in list(runs):
         if rid not in keep:
             del runs[rid]
